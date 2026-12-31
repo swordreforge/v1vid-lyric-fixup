@@ -4,8 +4,8 @@
 # `openvino` crate (runtime-linking): real library files, unversioned `.so`
 # symlinks, and a plugins.xml pointing at the staged CPU/GPU plugins.
 #
-# Usage:
-#   rust/scripts/stage_openvino_runtime.sh [SOURCE_LIBS_DIR] [DEST_DIR]
+# Usage (from the Rust workspace root or anywhere):
+#   scripts/stage_openvino_runtime.sh [SOURCE_LIBS_DIR] [DEST_DIR]
 #
 # SOURCE_LIBS_DIR defaults to the libs directory of an installed `openvino`
 # Python package (its location is only used as a file source; Python is not used
@@ -13,7 +13,7 @@
 # which the CLI picks up automatically.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+RUST_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEST_DEFAULT="${HOME}/.cache/realtime-lyrics/openvino-runtime"
 SRC="${1:-}"
 DEST="${2:-$DEST_DEFAULT}"
@@ -23,8 +23,10 @@ if [ -z "$SRC" ]; then
   OV_PY=""
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import openvino' >/dev/null 2>&1; then
     OV_PY="python3"
-  elif [ -x "$ROOT/.venv/bin/python" ]; then
-    OV_PY="$ROOT/.venv/bin/python"
+  elif [ -x "$RUST_DIR/.venv/bin/python" ] && "$RUST_DIR/.venv/bin/python" -c 'import openvino' >/dev/null 2>&1; then
+    OV_PY="$RUST_DIR/.venv/bin/python"
+  elif [ -x "$RUST_DIR/../.venv/bin/python" ] && "$RUST_DIR/../.venv/bin/python" -c 'import openvino' >/dev/null 2>&1; then
+    OV_PY="$RUST_DIR/../.venv/bin/python"
   else
     echo "error: cannot locate OpenVINO libs; pass SOURCE_LIBS_DIR (contains libopenvino_c.so*)" >&2
     exit 2

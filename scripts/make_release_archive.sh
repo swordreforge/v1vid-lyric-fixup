@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Create the public Rust-only source archive from the committed `rust/` tree.
+# Create the public Rust-only source archive from the committed Rust workspace.
 # Internal benchmark fixtures/results (third-party lyric text) are excluded via
-# rust/.gitattributes (`export-ignore`) and explicitly verified below.
+# .gitattributes (`export-ignore`) and explicitly verified below. Works both in
+# the monorepo (rust/ subdirectory) and in the standalone Rust repository.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REPO="$(cd "$ROOT/.." && pwd)"
-OUT="${1:-$ROOT/target/realtime-lyrics-rust.tar.gz}"
+RUST_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+GIT_ROOT="$(git -C "$RUST_DIR" rev-parse --show-toplevel)"
+PREFIX="$(git -C "$RUST_DIR" rev-parse --show-prefix)" # "rust/" in monorepo, "" standalone
+OUT="${1:-$RUST_DIR/target/realtime-lyrics-rust.tar.gz}"
 mkdir -p "$(dirname "$OUT")"
 
-# Archive from committed HEAD so release content is reproducible and does not
-# include uncommitted/local files. Commit changes before cutting a release.
-# Use the full-tree path filter (`HEAD rust`) rather than `HEAD:rust` so the
-# committed rust/.gitattributes export-ignore rules are honored.
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-git -C "$REPO" archive --worktree-attributes --format=tar HEAD rust | tar -xf - -C "$TMP"
-if [ -e "$TMP/rust/benchmarks" ]; then
-  echo "error: benchmark assets leaked from git archive (check rust/.gitattributes)" >&2
+if [ -n "$PREFIX" ]; then
+  git -C "$GIT_ROOT" archive --worktree-attributes --format=tar HEAD -- "${PREFIX%/}" | tar -xf - -C "$TMP"
+  SRC="$TMP/${PREFIX%/}"
+else
+  mkdir -p "$TMP/src"
+  git -C "$GIT_ROOT" archive --worktree-attributes --format=tar HEAD | tar -xf - -C "$TMP/src"
+  SRC="$TMP/src"
+fi
+if [ -e "$SRC/benchmarks" ]; then
+  echo "error: benchmark assets leaked from git archive (check .gitattributes)" >&2
   exit 1
 fi
-mv "$TMP/rust" "$TMP/realtime-lyrics-rust"
+mv "$SRC" "$TMP/realtime-lyrics-rust"
 tar -czf "$OUT" -C "$TMP" realtime-lyrics-rust
 
 LIST="$(tar -tzf "$OUT")"
 if printf '%s\n' "$LIST" | grep -qE '^realtime-lyrics-rust/benchmarks/?'; then
-  echo "error: benchmark assets leaked into release archive (check rust/.gitattributes)" >&2
+  echo "error: benchmark assets leaked into release archive (check .gitattributes)" >&2
   exit 1
 fi
 for required in \
