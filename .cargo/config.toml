@@ -1,0 +1,10 @@
+# Workspace Cargo configuration.
+#
+# On Linux, point CMake's FindVulkan at the committed glslc wrapper below so
+# direct `cargo build --features vulkan` invocations (including custom
+# RUSTFLAGS / --target / -Zbuild-std builds) also get the shaderc 2026.5 RTE16
+# workaround used by scripts/build_vulkan.sh. CMake still finds the system
+# Vulkan headers and libvulkan.so because the wrapper directory contains only
+# bin/glslc. An explicit external VULKAN_SDK overrides this default.
+[env]
+VULKAN_SDK = { value = "scripts/vulkan-sdk", relative = true, force = false }

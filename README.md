@@ -51,16 +51,24 @@ sudo pacman -S --needed vulkan-headers shaderc vulkan-icd-loader vulkan-intel vu
 # 默认 CPU 构建
 cargo build --release
 
-# 可选：Vulkan GPU ASR（检查依赖、处理 glslc RTE16 bug 并构建）
+# 可选：Vulkan GPU ASR
 ./scripts/build_vulkan.sh
 #   --check 仅检查依赖；--debug 构建 debug；--clean 清理 whisper-rs-sys CMake 缓存
 #   其他平台/工具链：VULKAN_SDK=/path/to/sdk GLSLC=/path/to/glslc 可覆盖
+
+# 直接 cargo 构建 Vulkan 也可以（无需手动设置 VULKAN_SDK）
+cargo build --release --features vulkan
+# 自定义 RUSTFLAGS / target / build-std 同样适用，例如：
+RUSTFLAGS="-C target-cpu=native" cargo +nightly build --release \
+  --target x86_64-unknown-linux-gnu -Zbuild-std --features vulkan
 
 # 可选：Intel oneAPI SYCL 后端（需 oneAPI 工具链；未在本地验证）
 cargo build --release -p realtime-lyrics-cli --features intel-sycl
 ```
 
-产物：`target/release/lyrics-lrc-rs`。
+产物：`target/release/lyrics-lrc-rs`（使用 `--target` 时为 `target/<triple>/release/lyrics-lrc-rs`）。
+
+Vulkan 构建说明：`glslc 2026.5`（shaderc）在优化 `RTE16` 着色器时会失败并留下 `set_rows_*_rte_*` 未定义符号。工作区在 `.cargo/config.toml` 中默认把 `VULKAN_SDK` 指向提交的包装器 `scripts/vulkan-sdk/bin/glslc`（系统头文件/`libvulkan` 仍自动查找；外部显式 `VULKAN_SDK` 优先），因此直接 `cargo build --features vulkan` 和 `scripts/build_vulkan.sh` 都会自动对带 `-DRTE16=1` 的着色器去掉 `-O`。如果此前失败构建留下了旧的 `whisper-rs-sys` CMake 缓存，请运行 `./scripts/build_vulkan.sh --clean` 或删除对应 `target/**/build/whisper-rs-sys` 目录后重建。
 
 ## 模型资产
 

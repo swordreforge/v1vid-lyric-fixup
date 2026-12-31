@@ -189,16 +189,27 @@ EOF
 chmod +x "$WRAPPER"
 
 # --- 6) Clean stale whisper-rs-sys CMake caches ------------------------------
-# whisper-rs-sys keeps its CMake build tree under target/<profile>/build and
-# caches Vulkan_GLSLC_EXECUTABLE. Force a reconfigure if it remembers a
-# different glslc or a CPU-only/previous failed configuration.
-WHISPER_BUILD_DIR="$TARGET_DIR/$PROFILE/build/whisper-rs-sys"
+# whisper-rs-sys keeps its CMake build tree under target/<profile>/build or
+# target/<triple>/<profile>/build depending on --target and caches
+# Vulkan_GLSLC_EXECUTABLE. Force a reconfigure if it remembers a different
+# glslc or a CPU-only/previous failed configuration.
+WHISPER_BUILD_DIRS=()
+while IFS= read -r d; do
+  [ -n "$d" ] && WHISPER_BUILD_DIRS+=("$d")
+done < <(find "$TARGET_DIR" -maxdepth 4 -type d -path "*/$PROFILE/build/whisper-rs-sys" 2>/dev/null | sort)
 if [ "$CLEAN_ONLY" -eq 1 ]; then
-  rm -rf "$WHISPER_BUILD_DIR"
-  echo "[build_vulkan] removed $WHISPER_BUILD_DIR"
+  if [ "${#WHISPER_BUILD_DIRS[@]}" -eq 0 ]; then
+    echo "[build_vulkan] no whisper-rs-sys build dirs found under $TARGET_DIR"
+  fi
+  for d in "${WHISPER_BUILD_DIRS[@]}"; do
+    rm -rf "$d"
+    echo "[build_vulkan] removed $d"
+  done
+  # Legacy/default locations even if the directory layout has not been created yet.
+  rm -rf "$TARGET_DIR/$PROFILE/build/whisper-rs-sys"
   exit 0
 fi
-if [ -d "$WHISPER_BUILD_DIR" ]; then
+for d in "${WHISPER_BUILD_DIRS[@]}"; do
   stale=0
   while IFS= read -r cache; do
     cached_glslc="$(grep -E '^Vulkan_GLSLC_EXECUTABLE:FILEPATH=' "$cache" | head -1 | cut -d= -f2- || true)"
@@ -207,16 +218,16 @@ if [ -d "$WHISPER_BUILD_DIR" ]; then
       stale=1
       break
     fi
-  done < <(find "$WHISPER_BUILD_DIR" -path '*/out/build/CMakeCache.txt' 2>/dev/null)
+  done < <(find "$d" -path '*/out/build/CMakeCache.txt' 2>/dev/null)
   if [ "$stale" -eq 1 ]; then
     if [ "$DO_BUILD" -eq 1 ]; then
       echo "[build_vulkan] removing stale whisper-rs-sys build cache (CMake glslc/Vulkan path changed)"
-      rm -rf "$WHISPER_BUILD_DIR"
+      rm -rf "$d"
     else
       echo "[build_vulkan] stale whisper-rs-sys cache detected (would be rebuilt on build)"
     fi
   fi
-fi
+done
 
 echo "[build_vulkan] Vulkan headers : $HEADER_DIR"
 echo "[build_vulkan] libvulkan      : $VULKAN_LIB"

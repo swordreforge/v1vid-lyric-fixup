@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# glslc wrapper committed for direct `cargo build --features vulkan` builds.
+#
+# shaderc/glslc 2026.5 fails spirv-opt on GL_EXT_spirv_intrinsics RTE16 shaders
+# with "RoundingModeRTE execution mode must not be specified multiple times",
+# which leaves set_rows_*_rte_* shader symbols undefined at link time. Strip -O
+# only for shader invocations that define RTE16=1; keep optimization elsewhere.
+# The wrapper locates the real system glslc without recursing into itself.
+set -euo pipefail
+
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+REAL="${GLSLC:-}"
+if [ -z "$REAL" ] || [ ! -x "$REAL" ] || [ "$REAL" -ef "$SELF" ]; then
+  REAL=""
+  IFS=':' read -r -a path_dirs <<< "${PATH:-}"
+  for dir in "${path_dirs[@]}"; do
+    candidate="${dir:-.}/glslc"
+    if [ -x "$candidate" ] && ! [ "$candidate" -ef "$SELF" ]; then
+      REAL="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$REAL" ] && [ -x /usr/bin/glslc ] && ! [ /usr/bin/glslc -ef "$SELF" ]; then
+  REAL=/usr/bin/glslc
+fi
+if [ -z "$REAL" ]; then
+  echo "error: glslc not found (set GLSLC=/path/to/glslc or install shaderc)" >&2
+  exit 127
+fi
+
+strip_opt=0
+for arg in "$@"; do
+  if [ "$arg" = "-DRTE16=1" ]; then
+    strip_opt=1
+    break
+  fi
+done
+args=()
+for arg in "$@"; do
+  if [ "$strip_opt" -eq 1 ] && [ "$arg" = "-O" ]; then
+    continue
+  fi
+  args+=("$arg")
+done
+exec "$REAL" "${args[@]}"
