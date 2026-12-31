@@ -18,11 +18,11 @@ use realtime_lyrics_core::{
     AlignDevice, AlignQuantization, ChineseConversion, DtwPreset, FallbackAligner,
     LineBuildOptions, LowConfidenceAction, LrcRenderOptions, LrcStyle, LyricAligner,
     LyricsPipeline, MetadataOverrides, NoopAligner, NoopSeparator, ReferenceQualityConfig,
-    ScnetConfig, ScnetDevice, ScnetOpenVinoSeparator, Wav2Vec2AlignConfig, Wav2Vec2Aligner,
-    WhisperConfig, WhisperDevice, WhisperTranscriber, compiled_gpu_backend,
-    default_align_model_dir, default_lrc_path, default_scnet_onnx_path, default_whisper_model_path,
-    detect_language_from_text, normalize_language_code, parse_reference_lyrics_file,
-    whisper_gpu_devices, whisper_system_info,
+    ScnetConfig, ScnetDevice, ScnetOpenVinoSeparator, TtmlRenderOptions, TtmlStyle,
+    Wav2Vec2AlignConfig, Wav2Vec2Aligner, WhisperConfig, WhisperDevice, WhisperTranscriber,
+    compiled_gpu_backend, default_align_model_dir, default_lrc_path, default_scnet_onnx_path,
+    default_ttml_path, default_whisper_model_path, detect_language_from_text,
+    normalize_language_code, parse_reference_lyrics_file, whisper_gpu_devices, whisper_system_info,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -30,8 +30,8 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "lyrics-lrc-rs",
     version,
-    about = "Offline Rust lyric pipeline: audio file(s) -> SCNet vocals -> whisper.cpp/wav2vec2 CTC -> complete LRC file(s)",
-    long_about = "Pure-Rust orchestration with native inference engines (OpenVINO for SCNet + wav2vec2 alignment, whisper.cpp for ASR).\nAccepts one or more audio files or a directory; batch runs reuse the same loaded models sequentially in one process.\nWrites complete LRC files atomically (standard by default; optional enhanced / enhanced-group / split-lines phrase sub-lines).\nNo streaming/partial output. With --lyrics / --lyrics-dir, ASR is skipped and reference lyric lines are force-aligned directly with wav2vec2."
+    about = "Offline Rust lyric pipeline: audio file(s) -> SCNet vocals -> whisper.cpp/wav2vec2 CTC -> complete LRC or TTML file(s)",
+    long_about = "Pure-Rust orchestration with native inference engines (OpenVINO for SCNet + wav2vec2 alignment, whisper.cpp for ASR).\nAccepts one or more audio files or a directory; batch runs reuse the same loaded models sequentially in one process.\nWrites complete files atomically: standard LRC by default, or W3C TTML2 with --format ttml (optional enhanced / enhanced-group / split-lines styles).\nNo streaming/partial output. With --lyrics / --lyrics-dir, ASR is skipped and reference lyric lines are force-aligned directly with wav2vec2."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -54,6 +54,11 @@ struct SharedOpts {
     /// Language code: auto, en, zh, ja, ... (auto-detect when omitted/auto).
     #[arg(long, default_value = "auto")]
     language: String,
+
+    /// Output format: lrc (default) or ttml (W3C TTML2 minimal document,
+    /// TTML2 Presentation profile, no Apple Music/iTunes extensions).
+    #[arg(long, default_value = "lrc")]
+    format: String,
 
     /// LRC header metadata.
     #[arg(long)]
@@ -271,12 +276,14 @@ struct LrcArgs {
     #[arg(value_name = "INPUT", required = true, num_args = 1..)]
     inputs: Vec<PathBuf>,
 
-    /// Output .lrc path for a single input (default: input path with .lrc extension).
+    /// Output path for a single input (default: input path with .lrc or .ttml
+    /// extension depending on --format).
     #[arg(short = 'o', long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
 
-    /// Output directory for .lrc files (named <input-stem>.lrc); required for
-    /// multiple inputs / directory input (default: next to each input).
+    /// Output directory for lyric files (named <input-stem>.lrc or .ttml
+    /// depending on --format); optional for multiple inputs / directories
+    /// (default: next to each input).
     #[arg(long, value_name = "DIR")]
     output_dir: Option<PathBuf>,
 
@@ -291,7 +298,8 @@ struct LrcArgs {
     #[arg(long, value_name = "DIR")]
     json_dir: Option<PathBuf>,
 
-    /// Print the LRC to stdout instead of writing a file (single input only).
+    /// Print the rendered output (LRC or TTML) to stdout instead of writing a file
+    /// (single input only).
     #[arg(long)]
     dry_run: bool,
 
@@ -444,6 +452,47 @@ enum JobOutcome {
     EmptyRefused,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Lrc,
+    Ttml,
+}
+
+impl OutputFormat {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "lrc" => Ok(Self::Lrc),
+            "ttml" => Ok(Self::Ttml),
+            other => Err(format!("unknown --format value {other:?}; use lrc or ttml")),
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Lrc => "lrc",
+            Self::Ttml => "ttml",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        self.extension()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lrc => "LRC",
+            Self::Ttml => "TTML",
+        }
+    }
+
+    fn default_path(self, input: &Path) -> PathBuf {
+        match self {
+            Self::Lrc => default_lrc_path(input),
+            Self::Ttml => default_ttml_path(input),
+        }
+    }
+}
+
 fn has_audio_extension(path: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
         "wav", "flac", "mp3", "ogg", "oga", "opus", "m4a", "mp4", "aac", "aiff", "aif",
@@ -526,6 +575,7 @@ fn find_batch_reference(lyrics_dir: &Path, input: &Path) -> Option<PathBuf> {
 /// Build and validate the per-input job list (inputs, reference lyrics, output
 /// and JSON paths) before loading any heavy models.
 fn plan_jobs(args: &LrcArgs) -> Result<(Vec<LrcJob>, bool), String> {
+    let format = OutputFormat::parse(&args.format)?;
     if args.output.is_some() && args.output_dir.is_some() {
         return Err("--output conflicts with --output-dir".into());
     }
@@ -610,9 +660,9 @@ fn plan_jobs(args: &LrcArgs) -> Result<(Vec<LrcJob>, bool), String> {
         } else if let Some(out) = &args.output {
             Some(out.clone())
         } else if let Some(dir) = &args.output_dir {
-            Some(dir.join(format!("{}.lrc", file_stem_for(&input))))
+            Some(dir.join(format!("{}.{}", file_stem_for(&input), format.extension())))
         } else {
-            Some(default_lrc_path(&input))
+            Some(format.default_path(&input))
         };
         let json = if let Some(path) = &args.json_out {
             Some(path.clone())
@@ -624,7 +674,7 @@ fn plan_jobs(args: &LrcArgs) -> Result<(Vec<LrcJob>, bool), String> {
         if let Some(out) = &output {
             if !outputs.insert(out.clone()) {
                 return Err(format!(
-                    "multiple inputs would overwrite the same LRC output {}; use distinct stems or --output-dir",
+                    "multiple inputs would overwrite the same output {}; use distinct stems or --output-dir",
                     out.display()
                 ));
             }
@@ -793,15 +843,31 @@ fn lrc_render_options(args: &SharedOpts) -> LrcRenderOptions {
     }
 }
 
+fn ttml_render_options(args: &SharedOpts) -> TtmlRenderOptions {
+    TtmlRenderOptions {
+        style: if args.enhanced_group {
+            TtmlStyle::Phrase
+        } else if args.enhanced {
+            TtmlStyle::Word
+        } else {
+            TtmlStyle::Line
+        },
+        phrase_gap_s: args.phrase_gap_s,
+        phrase_max_chars: args.phrase_max_chars,
+    }
+}
+
 fn json_payload(
     result: &realtime_lyrics_core::GenerationResult,
     args: &SharedOpts,
     lrc_options: &LrcRenderOptions,
+    format: OutputFormat,
 ) -> serde_json::Value {
     serde_json::json!({
         "document": &result.document,
         "stats": &result.stats,
         "render": {
+            "format": format.name(),
             "style": match lrc_options.style {
                 LrcStyle::Standard => "standard",
                 LrcStyle::Enhanced => "enhanced",
@@ -821,8 +887,9 @@ fn write_json_dump(
     result: &realtime_lyrics_core::GenerationResult,
     args: &SharedOpts,
     lrc_options: &LrcRenderOptions,
+    format: OutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = serde_json::to_vec_pretty(&json_payload(result, args, lrc_options))?;
+    let bytes = serde_json::to_vec_pretty(&json_payload(result, args, lrc_options, format))?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -884,6 +951,8 @@ fn process_job(
     args: &LrcArgs,
     metadata: &MetadataOverrides,
     lrc_options: &LrcRenderOptions,
+    ttml_options: &TtmlRenderOptions,
+    format: OutputFormat,
     job: &LrcJob,
 ) -> Result<JobOutcome, Box<dyn std::error::Error>> {
     let result = generate_for_job(pipeline, metadata, job)?;
@@ -893,11 +962,15 @@ fn process_job(
     }
 
     if let Some(json_path) = &job.json {
-        write_json_dump(json_path, &result, &args.opts, lrc_options)?;
+        write_json_dump(json_path, &result, &args.opts, lrc_options, format)?;
     }
 
     if args.dry_run {
-        print!("{}", result.render_lrc_with_options(lrc_options));
+        let rendered = match format {
+            OutputFormat::Lrc => result.render_lrc_with_options(lrc_options),
+            OutputFormat::Ttml => result.render_ttml_with_options(ttml_options),
+        };
+        print!("{rendered}");
         return Ok(JobOutcome::Written);
     }
 
@@ -905,17 +978,22 @@ fn process_job(
         .output
         .as_ref()
         .ok_or_else(|| "internal: missing output path".to_string())?;
-    let report = result.write_lrc_with_options(out_path, lrc_options)?;
+    let report = match format {
+        OutputFormat::Lrc => result.write_lrc_with_options(out_path, lrc_options)?,
+        OutputFormat::Ttml => result.write_ttml_with_options(out_path, ttml_options)?,
+    };
     tracing::info!(
         path = %report.path.display(),
         bytes = report.bytes,
         lines = report.lines,
-        "wrote complete LRC file (atomic replace)"
+        format = format.name(),
+        "wrote complete lyric file (atomic replace)"
     );
     Ok(JobOutcome::Written)
 }
 
 fn run_lrc(args: LrcArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let format = OutputFormat::parse(&args.format)?;
     let (jobs, batch_mode) = plan_jobs(&args)?;
     if args.jobs == 0 {
         return Err("--jobs must be >= 1".into());
@@ -972,6 +1050,7 @@ fn run_lrc(args: LrcArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         chinese_conversion,
     )?);
     let lrc_options = lrc_render_options(&args.opts);
+    let ttml_options = ttml_render_options(&args.opts);
     let metadata = MetadataOverrides {
         title: args.title.clone(),
         artist: args.artist.clone(),
@@ -991,18 +1070,28 @@ fn run_lrc(args: LrcArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut empty_refused = 0usize;
     if worker_count <= 1 {
         for job in &jobs {
-            match process_job(&pipeline, &args, &metadata, &lrc_options, job) {
+            match process_job(
+                &pipeline,
+                &args,
+                &metadata,
+                &lrc_options,
+                &ttml_options,
+                format,
+                job,
+            ) {
                 Ok(JobOutcome::Written) => succeeded += 1,
                 Ok(JobOutcome::EmptyRefused) => {
                     if single {
                         eprintln!(
-                            "error: no lyrics were recognized; refusing to write an empty LRC (use --allow-empty to override)"
+                            "error: no lyrics were recognized; refusing to write an empty {} (use --allow-empty to override)",
+                            format.label()
                         );
                         return Ok(ExitCode::from(3));
                     }
                     eprintln!(
-                        "error: {}: no lyrics were recognized; refusing to write an empty LRC (use --allow-empty to override)",
-                        job.input.display()
+                        "error: {}: no lyrics were recognized; refusing to write an empty {} (use --allow-empty to override)",
+                        job.input.display(),
+                        format.label()
                     );
                     empty_refused += 1;
                 }
@@ -1030,6 +1119,7 @@ fn run_lrc(args: LrcArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let args_ref = &args;
             let metadata_ref = &metadata;
             let lrc_options_ref = &lrc_options;
+            let ttml_options_ref = &ttml_options;
             let jobs_ref = &jobs;
             let next_ref = &next;
             let slots_ref = &slots;
@@ -1047,6 +1137,8 @@ fn run_lrc(args: LrcArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 args_ref,
                                 metadata_ref,
                                 lrc_options_ref,
+                                ttml_options_ref,
+                                format,
                                 &jobs_ref[idx],
                             )
                             .map_err(|err| err.to_string());
@@ -1109,7 +1201,8 @@ struct ServeRequest {
     /// Optional reference lyrics file for this request (switches to reference mode).
     #[serde(default)]
     lyrics: Option<PathBuf>,
-    /// LRC output path; defaults to --output-dir/<stem>.lrc or next to input.
+    /// Output path; defaults to --output-dir/<stem>.<ext> or next to input
+    /// (extension follows --format: .lrc or .ttml).
     #[serde(default)]
     output: Option<PathBuf>,
     /// JSON dump path; defaults to --json-dir/<stem>.json if configured.
@@ -1139,6 +1232,8 @@ struct ServeState {
     align_mode: String,
     chinese_conversion: ChineseConversion,
     lrc_options: LrcRenderOptions,
+    ttml_options: TtmlRenderOptions,
+    format: OutputFormat,
     asr_pipeline: Option<Arc<LyricsPipeline>>,
     reference_pipeline: Option<Arc<LyricsPipeline>>,
 }
@@ -1227,9 +1322,13 @@ impl ServeState {
         } else if let Some(path) = &req.output {
             Some(path.clone())
         } else if let Some(dir) = &self.output_dir {
-            Some(dir.join(format!("{}.lrc", file_stem_for(&input))))
+            Some(dir.join(format!(
+                "{}.{}",
+                file_stem_for(&input),
+                self.format.extension()
+            )))
         } else {
-            Some(default_lrc_path(&input))
+            Some(self.format.default_path(&input))
         };
         let json_path = if let Some(path) = &req.json_out {
             Some(path.clone())
@@ -1254,25 +1353,33 @@ impl ServeState {
         };
         let result = generate_for_job(&pipeline, &metadata, &job)?;
         if result.document.is_empty() && !self.opts.allow_empty {
-            return Err(
-                "no lyrics were recognized; refusing to write an empty LRC (use --allow-empty to override)"
-                    .into(),
-            );
+            return Err(format!(
+                "no lyrics were recognized; refusing to write an empty {} (use --allow-empty to override)",
+                self.format.label()
+            )
+            .into());
         }
-        let lrc = result.render_lrc_with_options(&self.lrc_options);
+        let rendered = match self.format {
+            OutputFormat::Lrc => result.render_lrc_with_options(&self.lrc_options),
+            OutputFormat::Ttml => result.render_ttml_with_options(&self.ttml_options),
+        };
         if let Some(path) = &json_path {
-            write_json_dump(path, &result, &self.opts, &self.lrc_options)?;
+            write_json_dump(path, &result, &self.opts, &self.lrc_options, self.format)?;
         }
         if let Some(path) = &output {
-            let report = result.write_lrc_with_options(path, &self.lrc_options)?;
+            let report = match self.format {
+                OutputFormat::Lrc => result.write_lrc_with_options(path, &self.lrc_options)?,
+                OutputFormat::Ttml => result.write_ttml_with_options(path, &self.ttml_options)?,
+            };
             tracing::info!(
                 path = %report.path.display(),
                 bytes = report.bytes,
                 lines = report.lines,
-                "wrote complete LRC file (atomic replace)"
+                format = self.format.name(),
+                "wrote complete lyric file (atomic replace)"
             );
         }
-        let render = json_payload(&result, &self.opts, &self.lrc_options)
+        let render = json_payload(&result, &self.opts, &self.lrc_options, self.format)
             .get("render")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
@@ -1282,7 +1389,8 @@ impl ServeState {
             "input": input.display().to_string(),
             "output": output.map(|p| p.display().to_string()),
             "json_out": json_path.map(|p| p.display().to_string()),
-            "lrc": lrc,
+            "format": self.format.name(),
+            "lrc": rendered,
             "document": result.document,
             "stats": result.stats,
             "render": render,
@@ -1324,8 +1432,10 @@ fn run_serve(args: ServeArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Some(dir) = &args.json_dir {
         std::fs::create_dir_all(dir)?;
     }
+    let format = OutputFormat::parse(&opts.format)?;
     let language = normalize_language_code(Some(&opts.language));
     let lrc_options = lrc_render_options(&opts);
+    let ttml_options = ttml_render_options(&opts);
     let default_reference = opts.lyrics.is_some() || opts.lyrics_dir.is_some();
     let mut state = ServeState {
         opts,
@@ -1335,6 +1445,8 @@ fn run_serve(args: ServeArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         align_mode,
         chinese_conversion,
         lrc_options,
+        ttml_options,
+        format,
         asr_pipeline: None,
         reference_pipeline: None,
     };
@@ -1611,6 +1723,8 @@ mod tests {
         assert_eq!(args.jobs, 4);
         let args = parse_lrc(&["song.wav", "--align-quantized", "int8"]);
         assert_eq!(args.align_quantized, "int8");
+        let args = parse_lrc(&["song.wav", "--format", "ttml"]);
+        assert_eq!(args.format, "ttml");
         let args = parse_lrc(&["song.wav"]);
         assert_eq!(args.align_quantized, "auto");
         let conflict = Cli::try_parse_from([
@@ -1796,5 +1910,39 @@ mod tests {
         ]);
         let err = plan_jobs(&missing).unwrap_err();
         assert!(err.contains("no reference lyrics found"), "{err}");
+    }
+
+    #[test]
+    fn ttml_format_paths_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("song.wav");
+        std::fs::write(&song, b"x").unwrap();
+
+        let args = parse_lrc(&[song.to_str().unwrap(), "--format", "ttml"]);
+        assert_eq!(args.format, "ttml");
+        let (jobs, batch) = plan_jobs(&args).unwrap();
+        assert!(!batch);
+        assert_eq!(
+            jobs[0].output.as_deref(),
+            Some(dir.path().join("song.ttml").as_path())
+        );
+
+        let out_dir = dir.path().join("out");
+        let args = parse_lrc(&[
+            song.to_str().unwrap(),
+            "--format",
+            "ttml",
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+        ]);
+        let (jobs, _) = plan_jobs(&args).unwrap();
+        assert_eq!(
+            jobs[0].output.as_deref(),
+            Some(out_dir.join("song.ttml").as_path())
+        );
+
+        let invalid = parse_lrc(&[song.to_str().unwrap(), "--format", "vtt"]);
+        let err = plan_jobs(&invalid).unwrap_err();
+        assert!(err.contains("--format"), "{err}");
     }
 }

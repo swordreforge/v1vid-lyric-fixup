@@ -215,8 +215,21 @@ pub fn write_lrc_atomic_with_options(
     path: impl AsRef<Path>,
     options: &LrcRenderOptions,
 ) -> Result<WriteReport> {
-    let path = path.as_ref();
     let text = render_lrc_with_options(doc, options);
+    let lines = doc
+        .lines
+        .iter()
+        .filter(|l| !clean_meta(&l.text).is_empty())
+        .count();
+    write_rendered_atomic(path.as_ref(), &text, lines)
+}
+
+/// Crash-safe whole-file write shared by the LRC and TTML writers.
+///
+/// Creates parent directories, writes to a temporary file in the target
+/// directory, flushes + `fsync`s it, renames it over `path`, and best-effort
+/// syncs the directory. On Unix the final file gets mode `0644`.
+pub(crate) fn write_rendered_atomic(path: &Path, text: &str, lines: usize) -> Result<WriteReport> {
     let bytes = text.len();
     let parent = path
         .parent()
@@ -248,11 +261,6 @@ pub fn write_lrc_atomic_with_options(
     }
     drop(persisted);
 
-    let lines = doc
-        .lines
-        .iter()
-        .filter(|l| !clean_meta(&l.text).is_empty())
-        .count();
     Ok(WriteReport {
         path: path.to_path_buf(),
         bytes,

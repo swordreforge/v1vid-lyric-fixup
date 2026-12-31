@@ -15,7 +15,8 @@
 - **参考歌词模式**（`--lyrics`）：跳过 ASR，用 wav2vec2 CTC 全局对齐已知歌词并保留参考歌词分行；支持纯文本或 `.lrc` 输入
 - **参考 + ASR 混合**（`--lyrics-hybrid`）：参考歌词漏行时用 ASR 补行并重新对齐
 - **对齐模型 INT8 权重量化**：可选自动优先加载本地 `.int8.xml`，显著减小模型并加速 CPU 对齐（缺失自动回退 fp32 ONNX）
-- **文本与输出**：OpenCC 兼容简繁转换（`--zh-convert`）、可选标点恢复（`--restore-punctuation`）、增强 LRC（逐词/词组）、按词组拆行（`--split-lines`）
+- **输出格式**：默认完整标准 LRC；可选增强 LRC / 拆行；新增 **W3C TTML2** 整文件输出（`--format ttml`，`hh:mm:ss.mmm` 时间、行级 `<p>` 与可选词/词组 `<span>`，无 Apple Music/iTunes 扩展）
+- **文本处理**：OpenCC 兼容简繁转换（`--zh-convert`）、可选标点恢复（`--restore-punctuation`）、增强 LRC（逐词/词组）、按词组拆行（`--split-lines`）
 - **批处理与常驻服务**：多文件/目录批处理、单进程模型复用、`--jobs N` 并发 worker；`serve` 为 stdin/stdout JSONL 常驻 worker
 - **缓存**：进程级模型缓存、默认开启的 OpenVINO 编译缓存
 - **原子输出**：默认输出标准 LRC；每个文件完整写入（临时文件 + `fsync` + rename），不产生半截文件
@@ -137,6 +138,9 @@ BIN=./target/release/lyrics-lrc-rs
 # 输入 song.flac -> 同路径 song.lrc（默认标准 LRC，原子覆盖）
 $BIN lrc song.flac --language zh
 
+# W3C TTML2 整文件输出（默认 .ttml 扩展名）
+$BIN lrc song.flac --language zh --format ttml -o out/song.ttml
+
 # 指定输出与元数据 + 导出 JSON
 $BIN lrc song.flac -o out/song.lrc --language zh \
   --title "Title" --artist "Artist" --album "Album" \
@@ -226,6 +230,30 @@ $BIN lrc song.flac --language zh --lyrics lyrics.txt \
 - `--zh-convert auto`（默认）：中文 ASR 输出转简体；参考歌词保留原字；`t2s` / `s2t` / `off` 可显式控制。
 - `--restore-punctuation`：基于停顿/行尾的启发式标点恢复，默认关闭（不判断疑问/感叹语气）。
 
+### TTML2 输出（W3C）
+
+```bash
+# 行级 TTML2：每个 lyric line 一个 <p begin end>
+$BIN lrc song.flac --language zh --format ttml -o song.ttml
+
+# 词/字级时间：--enhanced 生成内联 <span begin end>
+$BIN lrc song.flac --language zh --format ttml --enhanced -o song.ttml
+
+# 词组级时间：--enhanced-group 生成短语 <span begin end>
+$BIN lrc song.flac --language zh --format ttml --enhanced-group -o song.ttml
+
+# 批处理同样按 --format 写 <stem>.ttml
+$BIN lrc songs/ --language zh --format ttml --output-dir out/ttml
+```
+
+输出为最小 **W3C TTML2** 文档（`xmlns="http://www.w3.org/ns/ttml"`，`ttp:timeBase="media"`，声明标准 `ttml2-presentation` content profile；不使用 Apple Music/iTunes 的 `itunes:*` 扩展）：
+- `<head><metadata>` 写入 `<ttm:title>`（标题）与 `<ttm:desc>`（artist — album）
+- `<body><div>` 中每行一个 `<p begin="hh:mm:ss.mmm" end="hh:mm:ss.mmm" xml:space="preserve">`
+- 默认 `<p>` 只含纯文本；`--enhanced` 按词/字生成 `<span begin end>`（CJK 保留 `space_before` 空格），`--enhanced-group` 按词组生成 `<span begin end>`
+- 时间统一为毫秒精度 `hh:mm:ss.mmm`；XML 字符正确转义，非法 XML 1.0 控制字符会替换为空格；空行跳过
+- 默认输出路径/批处理文件名扩展名随 `--format` 变为 `.ttml`（`-o` 显式路径保持用户指定）；`--dry-run` 输出 TTML 文本；`--json-out` 的 `render.format` 为 `ttml`
+- `serve` 同样支持 `--format ttml`；响应中 `lrc` 字段承载当前格式的完整渲染文本，`format` 字段标明格式
+
 ### 批处理与常驻 worker
 
 ```bash
@@ -266,6 +294,7 @@ EOF 或 `{"shutdown":true}` 正常退出；`write:false` 只返回不写文件�
 | `--dtw-preset auto\|...` | whisper DTW head preset（按模型文件名自动识别） |
 | `--no-dtw` | 关闭 DTW（使用 whisper t0/t1，不推荐） |
 | `--max-line-s / --max-line-chars / --line-gap-s` | ASR 模式基础切行参数 |
+| `--format lrc\|ttml` | 输出格式（默认 lrc；ttml 为 W3C TTML2 整文件） |
 | `--offset-ms` | 所有时间戳平移（毫秒） |
 | `--allow-empty` | 空结果时仍写 header-only LRC |
 | `--quiet` | 仅输出 error 级别日志 |

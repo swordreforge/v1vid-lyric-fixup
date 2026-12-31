@@ -40,6 +40,10 @@ use crate::quality::{
     LowConfidenceAction, ReferenceQualityConfig, VocalActivity, evaluate_line, measure_line,
 };
 use crate::separator::VocalSeparator;
+use crate::ttml::{
+    TtmlRenderOptions, render_ttml, render_ttml_with_options, write_ttml_atomic,
+    write_ttml_atomic_with_options,
+};
 use crate::zh::{ChineseConversion, convert_line_words};
 
 /// Per-stage timings and summary counters, returned alongside every document.
@@ -112,6 +116,30 @@ impl GenerationResult {
         options: &LrcRenderOptions,
     ) -> Result<WriteReport> {
         write_lrc_atomic_with_options(&self.document, path, options)
+    }
+
+    /// Render the complete W3C TTML2 document (line-level paragraphs).
+    pub fn render_ttml(&self) -> String {
+        render_ttml(&self.document)
+    }
+
+    /// Render the complete W3C TTML2 document with the requested inline style.
+    pub fn render_ttml_with_options(&self, options: &TtmlRenderOptions) -> String {
+        render_ttml_with_options(&self.document, options)
+    }
+
+    /// Atomically write the complete W3C TTML2 file to `path`.
+    pub fn write_ttml(&self, path: impl AsRef<Path>) -> Result<WriteReport> {
+        write_ttml_atomic(&self.document, path)
+    }
+
+    /// Atomically write the complete W3C TTML2 file with inline timing spans.
+    pub fn write_ttml_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: &TtmlRenderOptions,
+    ) -> Result<WriteReport> {
+        write_ttml_atomic_with_options(&self.document, path, options)
     }
 }
 
@@ -1249,6 +1277,11 @@ pub fn decode_file(input: &Path) -> Result<AudioBuffer> {
 /// Path helper used by CLI default output naming.
 pub fn default_lrc_path(input: &Path) -> PathBuf {
     input.with_extension("lrc")
+}
+
+/// Default output path for TTML output: input path with `.ttml` extension.
+pub fn default_ttml_path(input: &Path) -> PathBuf {
+    input.with_extension("ttml")
 }
 
 #[cfg(test)]

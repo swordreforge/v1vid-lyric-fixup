@@ -52,6 +52,7 @@ pub mod punctuation;
 pub mod quality;
 pub mod reference;
 pub mod separator;
+pub mod ttml;
 pub mod zh;
 
 pub use align::{
@@ -84,7 +85,7 @@ pub use paths::{
 };
 pub use pipeline::{
     GenerationResult, LyricsPipeline, LyricsPipelineBuilder, PipelineStats, decode_file,
-    default_lrc_path,
+    default_lrc_path, default_ttml_path,
 };
 pub use punctuation::restore_punctuation;
 pub use quality::{
@@ -96,6 +97,10 @@ pub use separator::scnet::{
     ScnetConfig, ScnetDevice, ScnetOpenVinoSeparator, clear_scnet_model_cache,
 };
 pub use separator::{NoopSeparator, VocalSeparator};
+pub use ttml::{
+    TtmlRenderOptions, TtmlStyle, format_ttml_time, render_ttml, render_ttml_with_options,
+    write_ttml_atomic, write_ttml_atomic_with_options,
+};
 pub use zh::{ChineseConversion, convert_chinese, to_simplified, to_traditional};
 
 /// Clear process-wide cached SCNet / whisper.cpp / wav2vec2 models. Existing
