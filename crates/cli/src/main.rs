@@ -259,7 +259,8 @@ struct SharedOpts {
     #[arg(long, default_value_t = 0.0)]
     offset_ms: f64,
 
-    /// Allow writing an LRC header-only file when no lyrics were recognized.
+    /// Allow writing a header-only file when the pipeline produced no lines at
+    /// all (pure music normally produces an instrumental marker line instead).
     #[arg(long)]
     allow_empty: bool,
 
@@ -275,6 +276,12 @@ struct LrcArgs {
     /// scanned non-recursively in filename order.
     #[arg(value_name = "INPUT", required = true, num_args = 1..)]
     inputs: Vec<PathBuf>,
+
+    /// Skip inputs under this directory, or with a path component matching this
+    /// directory name (repeatable). Useful to exclude a directory already
+    /// classified as pure music, e.g. `--skip-dir 纯音乐`.
+    #[arg(long, value_name = "DIR")]
+    skip_dir: Vec<PathBuf>,
 
     /// Output path for a single input (default: input path with .lrc or .ttml
     /// extension depending on --format).
@@ -503,10 +510,65 @@ fn has_audio_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Path/name filters from `--skip-dir`.
+#[derive(Debug, Default)]
+struct SkipDirs {
+    canonical: Vec<PathBuf>,
+    names: Vec<OsString>,
+    suffixes: Vec<PathBuf>,
+}
+
+impl SkipDirs {
+    fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut out = Self::default();
+        for raw in paths {
+            let canonical = raw.canonicalize().ok();
+            if let Some(path) = &canonical {
+                out.canonical.push(path.clone());
+            }
+            let components: Vec<_> = raw
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect();
+            if components.len() == 1 {
+                if let std::path::Component::Normal(name) = components[0] {
+                    out.names.push(name.to_os_string());
+                }
+            } else if canonical.is_none() && !raw.is_absolute() {
+                out.suffixes.push(raw.clone());
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.canonical.is_empty() && self.names.is_empty() && self.suffixes.is_empty()
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if self
+            .canonical
+            .iter()
+            .any(|dir| path == dir || path.starts_with(dir))
+        {
+            return true;
+        }
+        if !self.names.is_empty()
+            && path.components().any(|c| match c {
+                std::path::Component::Normal(name) => self.names.iter().any(|skip| skip == name),
+                _ => false,
+            })
+        {
+            return true;
+        }
+        self.suffixes.iter().any(|suffix| path.ends_with(suffix))
+    }
+}
+
 /// Expand positional inputs (files and non-recursive directories) into a
 /// canonical, de-duplicated, deterministic file list. Returns
 /// `(files, directory_input_seen)`.
-fn expand_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
+fn expand_inputs(inputs: &[PathBuf], skip_dirs: &SkipDirs) -> Result<(Vec<PathBuf>, bool), String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut had_dir = false;
@@ -514,6 +576,10 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
         let canonical = raw
             .canonicalize()
             .map_err(|e| format!("input {}: {e}", raw.display()))?;
+        if skip_dirs.matches(&canonical) {
+            tracing::info!(path = %canonical.display(), "skipping input excluded by --skip-dir");
+            continue;
+        }
         if canonical.is_file() {
             if seen.insert(canonical.clone()) {
                 files.push(canonical);
@@ -521,24 +587,46 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
         } else if canonical.is_dir() {
             had_dir = true;
             let mut entries: Vec<PathBuf> = Vec::new();
+            let mut saw_audio = false;
+            let mut skipped_entries = 0usize;
             let read = std::fs::read_dir(&canonical)
                 .map_err(|e| format!("directory {}: {e}", canonical.display()))?;
             for entry in read {
                 let entry = entry.map_err(|e| format!("directory {}: {e}", canonical.display()))?;
                 let path = entry.path();
                 if path.is_file() && has_audio_extension(&path) {
+                    saw_audio = true;
                     let resolved = path.canonicalize().unwrap_or(path);
+                    if skip_dirs.matches(&resolved) {
+                        skipped_entries += 1;
+                        continue;
+                    }
                     if seen.insert(resolved.clone()) {
                         entries.push(resolved);
                     }
                 }
             }
             entries.sort();
-            if entries.is_empty() {
+            if entries.is_empty() && !saw_audio {
                 return Err(format!(
                     "directory {} contains no supported audio files (wav/flac/mp3/ogg/opus/m4a/mp4/aac/aiff)",
                     canonical.display()
                 ));
+            }
+            if entries.is_empty() {
+                tracing::info!(
+                    path = %canonical.display(),
+                    skipped = skipped_entries,
+                    "all audio entries skipped by --skip-dir"
+                );
+                continue;
+            }
+            if skipped_entries > 0 {
+                tracing::info!(
+                    path = %canonical.display(),
+                    skipped = skipped_entries,
+                    "skipped audio entries by --skip-dir"
+                );
             }
             files.extend(entries);
         } else {
@@ -549,6 +637,11 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
         }
     }
     if files.is_empty() {
+        if !skip_dirs.is_empty() {
+            return Err(
+                "no input audio files found (all inputs were skipped by --skip-dir)".into(),
+            );
+        }
         return Err("no input audio files found".into());
     }
     Ok((files, had_dir))
@@ -588,7 +681,8 @@ fn plan_jobs(args: &LrcArgs) -> Result<(Vec<LrcJob>, bool), String> {
     if args.lyrics_hybrid && args.lyrics.is_none() && args.lyrics_dir.is_none() {
         return Err("--lyrics-hybrid requires --lyrics or --lyrics-dir".into());
     }
-    let (files, directory_input) = expand_inputs(&args.inputs)?;
+    let skip_dirs = SkipDirs::from_paths(&args.skip_dir);
+    let (files, directory_input) = expand_inputs(&args.inputs, &skip_dirs)?;
     let batch_mode = directory_input || files.len() > 1;
     if batch_mode && args.dry_run {
         return Err("--dry-run supports a single input file; run per file for batches".into());
@@ -941,6 +1035,7 @@ fn generate_for_job(
         dropped_lines = stats.dropped_lines,
         filled_lines = stats.filled_lines,
         rejected_fill_lines = stats.rejected_fill_lines,
+        instrumental = stats.instrumental,
         "pipeline finished"
     );
     Ok(result)
@@ -1944,5 +2039,46 @@ mod tests {
         let invalid = parse_lrc(&[song.to_str().unwrap(), "--format", "vtt"]);
         let err = plan_jobs(&invalid).unwrap_err();
         assert!(err.contains("--format"), "{err}");
+    }
+
+    #[test]
+    fn skip_dir_excludes_pure_music_directory_by_name_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let pure = dir.path().join("纯音乐");
+        let rock = dir.path().join("rock");
+        std::fs::create_dir_all(&pure).unwrap();
+        std::fs::create_dir_all(&rock).unwrap();
+        let a = pure.join("a.wav");
+        let b = rock.join("b.wav");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+
+        // Matching a directory name anywhere in the input path.
+        let args = parse_lrc(&[
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "--skip-dir",
+            "纯音乐",
+        ]);
+        let (jobs, _) = plan_jobs(&args).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].input, b.canonicalize().unwrap());
+
+        // Matching an explicit directory path skips an entire input directory.
+        let args = parse_lrc(&[
+            pure.to_str().unwrap(),
+            rock.to_str().unwrap(),
+            "--skip-dir",
+            pure.to_str().unwrap(),
+        ]);
+        let (jobs, batch) = plan_jobs(&args).unwrap();
+        assert!(batch);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].input, b.canonicalize().unwrap());
+
+        // All inputs skipped -> clear error rather than an empty batch.
+        let args = parse_lrc(&[pure.to_str().unwrap(), "--skip-dir", "纯音乐"]);
+        let err = plan_jobs(&args).unwrap_err();
+        assert!(err.contains("--skip-dir"), "{err}");
     }
 }

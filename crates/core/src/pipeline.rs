@@ -82,6 +82,10 @@ pub struct PipelineStats {
     /// alignment by the CTC-confidence / vocal-energy validation.
     #[serde(default)]
     pub rejected_fill_lines: usize,
+    /// ASR mode: no usable lyric text was recognized; a complete instrumental
+    /// marker line was emitted instead of failing with an empty result.
+    #[serde(default)]
+    pub instrumental: bool,
 }
 
 /// Result of a pipeline run: the complete document, the raw transcription
@@ -140,6 +144,31 @@ impl GenerationResult {
         options: &TtmlRenderOptions,
     ) -> Result<WriteReport> {
         write_ttml_atomic_with_options(&self.document, path, options)
+    }
+}
+
+/// Marker text used when ASR mode detects an instrumental/pure-music track
+/// (no usable lyric words recognized). Language-aware defaults: Simplified
+/// Chinese, Japanese, or English.
+pub fn instrumental_marker_text(language: Option<&str>) -> &'static str {
+    match normalize_language_code(language).as_deref() {
+        Some("zh") => "♪ 纯音乐，请欣赏",
+        Some("ja") => "♪ インストゥルメンタル",
+        _ => "♪ Instrumental",
+    }
+}
+
+fn instrumental_marker_line(language: Option<&str>, duration_s: f64) -> LyricLine {
+    let end_s = if duration_s.is_finite() && duration_s > 0.0 {
+        duration_s
+    } else {
+        0.0
+    };
+    LyricLine {
+        start_s: 0.0,
+        end_s,
+        text: instrumental_marker_text(language).to_string(),
+        words: Vec::new(),
     }
 }
 
@@ -711,6 +740,7 @@ impl LyricsPipeline {
             dropped_lines,
             filled_lines,
             rejected_fill_lines,
+            instrumental: false,
         };
         tracing::info!(
             lines = stats.lines,
@@ -752,30 +782,57 @@ impl LyricsPipeline {
         let transcribe_s = t_asr.elapsed().as_secs_f64();
         transcription.language = normalize_language_code(transcription.language.as_deref())
             .or_else(|| self.line_options.language.clone());
-
-        // 4) Optional forced alignment (no-op in v1).
-        let t_align = Instant::now();
-        let transcription = self.aligner.align(asr_audio.plane(0), transcription)?;
-        let align_s = t_align.elapsed().as_secs_f64();
-
-        // 5) Line grouping with energy-envelope pauses.
-        let t_group = Instant::now();
-        let pauses = PauseMap::from_samples(asr_audio.plane(0), asr_audio.sample_rate());
-        let mut line_options = self.line_options.clone();
-        if line_options.language.is_none() {
-            line_options.language = transcription.language.clone();
-        }
-        let lines = build_lines(&transcription.words, Some(&pauses), &line_options);
-        let lines = finalize_lines(
-            lines,
-            &line_options,
-            self.chinese_conversion,
-            false,
-            Some(&pauses),
-        );
-        let group_s = t_group.elapsed().as_secs_f64();
-
         let duration_s = mix.duration_s();
+
+        let has_text = !transcription.text.trim().is_empty()
+            || !transcription.words.is_empty()
+            || transcription
+                .segments
+                .iter()
+                .any(|segment| !segment.text.trim().is_empty());
+        let (transcription, align_s, lines, group_s, instrumental) = if !has_text {
+            // Instrumental / pure music: Whisper returned no lyric tokens.
+            // Skip forced alignment and line grouping and emit a complete,
+            // explicitly marked output document instead of an empty result.
+            tracing::info!(
+                language = transcription.language.as_deref().unwrap_or("?"),
+                "no lyric text detected; skipping alignment and emitting instrumental marker"
+            );
+            let marker = instrumental_marker_line(transcription.language.as_deref(), duration_s);
+            (transcription, 0.0, vec![marker], 0.0, true)
+        } else {
+            // 4) Optional forced alignment (no-op in v1).
+            let t_align = Instant::now();
+            let transcription = self.aligner.align(asr_audio.plane(0), transcription)?;
+            let align_s = t_align.elapsed().as_secs_f64();
+
+            // 5) Line grouping with energy-envelope pauses.
+            let t_group = Instant::now();
+            let pauses = PauseMap::from_samples(asr_audio.plane(0), asr_audio.sample_rate());
+            let mut line_options = self.line_options.clone();
+            if line_options.language.is_none() {
+                line_options.language = transcription.language.clone();
+            }
+            let lines = build_lines(&transcription.words, Some(&pauses), &line_options);
+            let lines = finalize_lines(
+                lines,
+                &line_options,
+                self.chinese_conversion,
+                false,
+                Some(&pauses),
+            );
+            let group_s = t_group.elapsed().as_secs_f64();
+            let instrumental = lines.is_empty();
+            let lines = if instrumental {
+                vec![instrumental_marker_line(
+                    transcription.language.as_deref(),
+                    duration_s,
+                )]
+            } else {
+                lines
+            };
+            (transcription, align_s, lines, group_s, instrumental)
+        };
         let doc_metadata = LyricsMetadata {
             title: metadata.title.clone(),
             artist: metadata.artist.clone(),
@@ -804,7 +861,11 @@ impl LyricsPipeline {
             separator: self.separator.name().to_string(),
             transcriber: transcriber.name().to_string(),
             transcriber_backend,
-            aligner: self.aligner.name().to_string(),
+            aligner: if instrumental {
+                "none".to_string()
+            } else {
+                self.aligner.name().to_string()
+            },
             language: transcription.language.clone(),
             words: transcription.words.len(),
             lines: document.lines.len(),
@@ -812,10 +873,12 @@ impl LyricsPipeline {
             dropped_lines: 0,
             filled_lines: 0,
             rejected_fill_lines: 0,
+            instrumental,
         };
         tracing::info!(
             lines = stats.lines,
             words = stats.words,
+            instrumental = stats.instrumental,
             language = stats.language.as_deref().unwrap_or("?"),
             total_s = format!("{:.2}", stats.total_s),
             "lyrics document ready"
@@ -2548,5 +2611,53 @@ mod tests {
         assert_eq!(asr.document.lines[1].text, "world.");
         assert_eq!(asr.document.lines[2].text, "Second");
         assert_eq!(asr.document.lines[3].text, "line");
+    }
+    struct InstrumentalTranscriber;
+    impl Transcriber for InstrumentalTranscriber {
+        fn transcribe(&self, audio: &AudioBuffer) -> Result<Transcription> {
+            Ok(Transcription {
+                text: String::new(),
+                language: Some("zh".into()),
+                segments: Vec::new(),
+                words: Vec::new(),
+                duration_s: audio.duration_s(),
+            })
+        }
+        fn name(&self) -> &str {
+            "instrumental-fake"
+        }
+    }
+
+    #[test]
+    fn instrumental_asr_emits_complete_marker_document() {
+        let sr = 16_000u32;
+        let audio = AudioBuffer::from_mono(sr, vec![0.0f32; sr as usize * 3]).unwrap();
+        let pipeline = LyricsPipeline::builder()
+            .separator(Arc::new(NoopSeparator))
+            .transcriber(Arc::new(InstrumentalTranscriber))
+            .build()
+            .unwrap();
+        let result = pipeline
+            .generate_audio(&audio, &MetadataOverrides::new().title("No Vocals"))
+            .unwrap();
+        assert!(result.stats.instrumental);
+        assert_eq!(result.stats.lines, 1);
+        assert_eq!(result.stats.words, 0);
+        assert_eq!(result.stats.aligner, "none");
+        assert_eq!(result.document.lines.len(), 1);
+        let line = &result.document.lines[0];
+        assert_eq!(line.text, "♪ 纯音乐，请欣赏");
+        assert_eq!(line.start_s, 0.0);
+        assert!((line.end_s - 3.0).abs() < 1e-9);
+        assert!(line.words.is_empty());
+        let lrc = result.render_lrc();
+        assert!(lrc.contains("[00:00.00]♪ 纯音乐，请欣赏"), "{lrc}");
+        let ttml = result.render_ttml();
+        assert!(
+            ttml.contains(
+                "<p begin=\"00:00:00.000\" end=\"00:00:03.000\" xml:space=\"preserve\">♪ 纯音乐，请欣赏</p>"
+            ),
+            "{ttml}"
+        );
     }
 }

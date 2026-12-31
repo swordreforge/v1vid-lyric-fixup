@@ -161,7 +161,17 @@ $BIN lrc song.flac --language en --dry-run
 $BIN lrc vocals.wav --language ja --no-separate
 ```
 
-退出码：`0` 成功；`1` 运行时/IO/模型/显式对齐失败；`2` 参数错误；`3` 结果为空且未指定 `--allow-empty`。
+退出码：`0` 成功；`1` 运行时/IO/模型/显式对齐失败；`2` 参数错误；`3` 结果为空且未指定 `--allow-empty`（ASR 模式识别为纯音乐时会生成纯音乐标记，不再触发）。
+
+### 纯音乐（无歌词）
+
+ASR 模式成功运行但未识别出可用歌词时，视为纯音乐：跳过强制对齐/切行，直接生成一条完整标记行并返回成功；`stats.instrumental` 为 `true`，`stats.aligner` 为 `none`。
+
+```lrc
+[00:00.00]♪ 纯音乐，请欣赏
+```
+
+TTML 中同样输出为一条 `<p begin="00:00:00.000" end="<曲长>">`，不引入 Apple/iTunes 扩展。标记文本按识别语言选择默认值：中文 `♪ 纯音乐，请欣赏`、日文 `♪ インストゥルメンタル`、其他 `♪ Instrumental`。参考歌词模式不受影响。
 
 ### 参考歌词模式
 
@@ -271,11 +281,16 @@ $BIN lrc songs/ --language zh --output-dir out/lrc --json-dir out/json
 # 目录批处理 + 并发 worker（建议 --jobs 2）
 $BIN lrc songs/ --language zh --output-dir out/lrc --jobs 2 --whisper-device gpu
 
+# 跳过已分类为纯音乐的目录（按目录名或路径匹配，可重复）
+$BIN lrc library/ --language zh --skip-dir 纯音乐 --skip-dir library/instrumental \
+  --output-dir out/lrc
+
 # 多文件参考歌词批处理：--lyrics-dir 按 <stem>.lrc 优先，其次 <stem>.txt
 $BIN lrc song1.flac song2.flac --lyrics-dir refs/ --output-dir out/lrc
 ```
 
 - 多文件/目录时不能使用单文件专用的 `-o` / `--json-out` / `--dry-run` / `--lyrics`（改用 `--output-dir` / `--json-dir` / `--lyrics-dir`）。
+- `--skip-dir DIR` 可重复：匹配输入路径中的同名目录组件，或匹配显式路径前缀，用于跳过已归类的纯音乐目录；目录内音频全被跳过时忽略该目录，全部输入被跳过会报参数错误。
 - 批处理逐文件隔离错误：失败会打印 `error: <input>: ...` 并继续；最终有错误 exit 1，仅空结果被拒 exit 3，否则 0。
 - `--jobs 0` 报错；默认 1（顺序）。`--jobs N` 共享同一 pipeline，模型内部推理串行化，2 worker 通常有收益，4+ 受模型/GPU 串行限制无明显额外收益。
 
@@ -304,7 +319,8 @@ EOF 或 `{"shutdown":true}` 正常退出；`write:false` 只返回不写文件�
 | `--max-line-s / --max-line-chars / --line-gap-s` | ASR 模式基础切行参数 |
 | `--format lrc\|ttml` | 输出格式（默认 lrc；ttml 为 W3C TTML2 整文件） |
 | `--offset-ms` | 所有时间戳平移（毫秒） |
-| `--allow-empty` | 空结果时仍写 header-only LRC |
+| `--skip-dir DIR` | 跳过匹配目录（按路径或目录名，可重复），如 `--skip-dir 纯音乐` |
+| `--allow-empty` | 空结果时仍写 header-only 文件（纯音乐默认生成标记行） |
 | `--quiet` | 仅输出 error 级别日志 |
 | `--json-out FILE` | 导出 `document`、`stats`、`render` |
 | `doctor [--json]` | 检查 OpenVINO/whisper/对齐模型/GPU/缓存状态 |

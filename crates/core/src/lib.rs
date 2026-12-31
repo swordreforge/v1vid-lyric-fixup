@@ -85,7 +85,7 @@ pub use paths::{
 };
 pub use pipeline::{
     GenerationResult, LyricsPipeline, LyricsPipelineBuilder, PipelineStats, decode_file,
-    default_lrc_path, default_ttml_path,
+    default_lrc_path, default_ttml_path, instrumental_marker_text,
 };
 pub use punctuation::restore_punctuation;
 pub use quality::{
