@@ -1,0 +1,29 @@
+[package]
+name = "realtime-lyrics-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "CLI for the realtime-lyrics-core offline LRC pipeline"
+license.workspace = true
+
+[[bin]]
+name = "lyrics-lrc-rs"
+path = "src/main.rs"
+
+[features]
+default = []
+# Forwarded whisper.cpp GPU backends (requires system Vulkan or Intel oneAPI SYCL toolchain).
+vulkan = ["realtime-lyrics-core/vulkan"]
+intel-sycl = ["realtime-lyrics-core/intel-sycl"]
+
+[dependencies]
+realtime-lyrics-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

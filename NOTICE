@@ -1,0 +1,9 @@
+realtime-lyrics Rust workspace
+Copyright (c) 2026 swordreforge
+
+This distribution is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and
+LICENSE-APACHE). Third-party notices and full license texts are in
+THIRD_PARTY_NOTICES.md and licenses/.
+
+This Rust source distribution does not include the Python prototype, model
+weights, or internal benchmark fixtures/results.
